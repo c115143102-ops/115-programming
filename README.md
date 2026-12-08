@@ -19,3 +19,21 @@
    ```
 
 程式預設偵測座標 `(1220, 414)`，目標色為 `(83, 83, 83)`，並允許每個 RGB 色彩通道有 12 的誤差。若未觸發，請依遊戲視窗位置調整 [dino_auto.py](game%20bot/dino_auto.py) 中的 `SAMPLE_POINT` 和 `TARGET_COLOR`。按 `Ctrl+C` 可停止；將滑鼠移到螢幕左上角也會觸發 PyAutoGUI 的安全停止機制。
+
+## 人體骨架偵測（Streamlit）
+
+[`mediapipe example/bodydetect.py`](mediapipe%20example/bodydetect.py) 使用新版 MediaPipe Tasks Pose Landmarker 偵測圖片中的人體。上傳圖片後，頁面會左右並排顯示原圖與骨架疊圖。首次執行時會自動從 MediaPipe 官方模型庫下載模型，並儲存在使用者目錄的 `.cache/mediapipe` 資料夾。
+
+1. 安裝依賴套件：
+
+   ```powershell
+   conda run -n iem_python python -m pip install -r requirements.txt
+   ```
+
+2. 啟動網頁程式：
+
+   ```powershell
+   conda run -n iem_python python -m streamlit run "mediapipe example/bodydetect.py"
+   ```
+
+3. 在瀏覽器開啟 Streamlit 顯示的網址（通常是 `http://localhost:8501`），按「載入圖片」選擇圖片。
