@@ -1,6 +1,16 @@
 # 115-programming
 2026/10/6
 
+## Tetris 網頁內建 AI
+
+[`game bot/tetris_bot_simple.py`](game%20bot/tetris_bot_simple.py) 會使用 Python 標準函式庫，在 Windows 上啟動 Chrome 或 Edge、開啟 Tetris 網頁並啟用遊戲內建 AI，不需要安裝套件或設定螢幕座標。
+
+```powershell
+conda run -n iem_python python "game bot\tetris_bot_simple.py"
+```
+
+請先確認已安裝 Chrome 或 Edge，且網路可以連線至 `play.tetris.com`。程式會使用獨立的暫存瀏覽器設定；按 `Ctrl+C` 停止時，會關閉程式啟動的瀏覽器並清除暫存資料。若網站更新遊戲介面，內建 AI 的偵測可能需要跟著調整。
+
 ## Chrome 小恐龍自動跳躍
 
 使用 `game bot/dino_auto.py` 偵測指定螢幕座標的像素顏色，並在偵測到障礙物時按下空白鍵。
