@@ -32,12 +32,109 @@ GAME_START_TIMEOUT = 10
 HTTP_TIMEOUT = 5
 WEBSOCKET_TIMEOUT = 15
 POLL_INTERVAL = 0.5
-MONITOR_INTERVAL = 2
+MONITOR_INTERVAL = 0.5
+GAME_SPEED_MULTIPLIER = 1.5
+LATE_GAME_START_LEVEL = 6
+LATE_GAME_SPEED_MULTIPLIER = 1.0
+GAME_SCORE_MULTIPLIER = 550_000
+# 偏重多行清除與四消，同時保留避洞、控高的懲罰，降低盲目堆塔風險。
+AI_STRATEGY = {
+    "singleLineClear": 100,
+    "doubleLineClear": 300,
+    "tripleLineClear": 650,
+    "tetrisLineClear": 1400,
+    "perRowFit": 6,
+    "perCave": -90,
+    "holeCheckDepthLimit": 12,
+    "perHole": -250,
+    "perCoveredISlotDepth": -60,
+    "coveredISlotMaxTopDepth": 4,
+    "maxMinoYMultiplier": -18,
+}
+# 固定且縮短動作等待，避免高堆疊時控制延遲過久。
+AI_ACTION_TIMING = {
+    "firstActionMinDelayMSEC": 120,
+    "firstActionMaxDelayMSEC": 120,
+    "actionPreDelayMSEC": 50,
+}
+LATE_GAME_ACTION_TIMING = {
+    "firstActionMinDelayMSEC": 20,
+    "firstActionMaxDelayMSEC": 20,
+    "actionPreDelayMSEC": 30,
+}
+AI_USE_HOLD = True
+# 每個落點往後搜尋兩塊，搭配寬度 4 的 beam，避免全深度窮舉拖慢遊戲。
+AI_LOOKAHEAD_DEPTH = 2
+AI_LOOKAHEAD_BEAM_WIDTH = 4
+AI_LOOKAHEAD_DISCOUNT = 0.75
 AI_READY_EXPRESSION = r"""(() => {
   const frame = document.getElementById("tetris-game-iframe");
   const gameWindow = frame && frame.contentWindow;
   const app = gameWindow && gameWindow.mBPSApp;
   if (!app || typeof app.setIsAIAutoModeOn !== "function") return null;
+
+  const appConfig = typeof app.x1204575278780102846x === "function"
+    ? app.x1204575278780102846x()
+    : null;
+  const evaluation = appConfig
+    && typeof appConfig.getDictionaryWithKeyStringPath === "function"
+    && appConfig.getDictionaryWithKeyStringPath(
+    "gameMgr.game.players.player-base.playerComponents.control.params.AIInput.evaluation"
+  );
+  const canConfigureStrategy = evaluation
+    && typeof evaluation.setIntValueWithKeyString === "function"
+    && typeof evaluation.toJSONString === "function";
+  if (canConfigureStrategy) {
+    for (const [name, value] of Object.entries(__AI_STRATEGY__)) {
+      evaluation.setIntValueWithKeyString(name, value);
+    }
+  }
+  const evaluationValues = canConfigureStrategy
+    ? JSON.parse(evaluation.toJSONString())
+    : {};
+  const strategyApplied = Boolean(
+    canConfigureStrategy && Object.entries(__AI_STRATEGY__).every(
+      ([name, value]) => evaluationValues[name] === value
+    )
+  );
+  const scoreParams = appConfig
+    && typeof appConfig.getDictionaryWithKeyStringPath === "function"
+    && appConfig.getDictionaryWithKeyStringPath(
+    "gameMgr.game.players.player-base.playerComponents.score.params"
+  );
+  const canConfigureScore = scoreParams
+    && typeof scoreParams.setIntValueWithKeyString === "function"
+    && typeof scoreParams.getIntValueWithKeyStringPath === "function";
+  if (canConfigureScore) {
+    scoreParams.setIntValueWithKeyString("scoreMultiplier", __GAME_SCORE_MULTIPLIER__);
+  }
+  const scoreMultiplierApplied = Boolean(
+    canConfigureScore
+      && scoreParams.getIntValueWithKeyStringPath("scoreMultiplier") === __GAME_SCORE_MULTIPLIER__
+  );
+  const aiInput = appConfig
+    && typeof appConfig.getDictionaryWithKeyStringPath === "function"
+    && appConfig.getDictionaryWithKeyStringPath(
+    "gameMgr.game.players.player-base.playerComponents.control.params.AIInput"
+  );
+  const canConfigureTiming = aiInput
+    && typeof aiInput.setIntValueWithKeyString === "function"
+    && typeof aiInput.toJSONString === "function";
+  if (canConfigureTiming) {
+    for (const [name, value] of Object.entries(__AI_ACTION_TIMING__)) {
+      aiInput.setIntValueWithKeyString(name, value);
+    }
+  }
+  const aiInputValues = canConfigureTiming ? JSON.parse(aiInput.toJSONString()) : {};
+  const aiControlsApplied = Boolean(
+    canConfigureTiming
+      && Object.entries(__AI_ACTION_TIMING__).every(
+      ([name, value]) => aiInputValues[name] === value
+    )
+  );
+
+  const previousGameSpeed = app.mTimeScale;
+  app.mTimeScale = __GAME_SPEED__;
   const canvas = gameWindow.document.querySelector("#GameCanvas");
   const director = gameWindow.cc && gameWindow.cc.director;
   const scene = director && director.getScene();
@@ -48,7 +145,16 @@ AI_READY_EXPRESSION = r"""(() => {
     && canvasNode.children.some((node) => node.name === "mainMenu-rootView")
   );
   if (!canvas || !menuReady) {
-    return { enabled: app.getIsAIAutoModeOn(), canvasFound: Boolean(canvas), menuReady };
+    return {
+      enabled: app.getIsAIAutoModeOn(),
+      canvasFound: Boolean(canvas),
+      menuReady,
+      strategyApplied,
+      scoreMultiplierApplied,
+      aiControlsApplied,
+      gameSpeed: app.mTimeScale,
+      speedChanged: previousGameSpeed !== app.mTimeScale,
+    };
   }
   app.setIsAIAutoModeOn(true);
   frame.focus();
@@ -62,6 +168,11 @@ AI_READY_EXPRESSION = r"""(() => {
     enabled: app.getIsAIAutoModeOn(),
     canvasFound: Boolean(canvas),
     menuReady,
+    strategyApplied,
+    scoreMultiplierApplied,
+    aiControlsApplied,
+    gameSpeed: app.mTimeScale,
+    speedChanged: previousGameSpeed !== app.mTimeScale,
   };
 })()"""
 GAME_STARTED_EXPRESSION = r"""(() => {
@@ -76,6 +187,326 @@ GAME_STARTED_EXPRESSION = r"""(() => {
     && canvasNode.children.some((node) => node.name === "game-rootView")
   );
 })()"""
+AI_LOOKAHEAD_CODE = r"""function installLookahead(ai, player, lineWeights, depth, beamWidth, discount) {
+  const finders = [ai.mTargetFinder1, ai.mTargetFinder2].filter(Boolean);
+  const pieceData = ai.mTargetFinder1 && ai.mTargetFinder1.mPieceData;
+  if (finders.length < 2 || !pieceData) return false;
+
+  const width = ai.mMatrixWidth;
+  const height = ai.mMatrixHeight;
+  const fullRow = (1 << width) - 1;
+  const shapeCache = new Map();
+
+  function shapesFor(typeId) {
+    if (shapeCache.has(typeId)) return shapeCache.get(typeId);
+    const shapes = [];
+    const seen = new Set();
+    for (let facing = 0; facing < 4; facing++) {
+      const transform = pieceData.computeTransformId(4, 4, facing);
+      const piece = pieceData.getPiece(typeId, transform);
+      if (!piece) continue;
+      const rawCells = piece.mMinosXY
+        .slice(0, piece.mNumMinos)
+        .map((cell) => [cell % width - piece.mX, Math.floor(cell / width) - piece.mY]);
+      const minX = Math.min(...rawCells.map((cell) => cell[0]));
+      const minY = Math.min(...rawCells.map((cell) => cell[1]));
+      const cells = rawCells
+        .map(([x, y]) => [x - minX, y - minY])
+        .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      const key = cells.map((cell) => cell.join(",")).join(";");
+      if (!seen.has(key)) {
+        seen.add(key);
+        shapes.push(cells);
+      }
+    }
+    shapeCache.set(typeId, shapes);
+    return shapes;
+  }
+
+  function rowsFrom(matrixMinos) {
+    const rows = Array(height).fill(0);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (matrixMinos[y * width + x] !== 0) rows[y] |= 1 << x;
+      }
+    }
+    return rows;
+  }
+
+  function boardQuality(rows) {
+    const heights = Array(width).fill(0);
+    let aggregateHeight = 0;
+    let holes = 0;
+    let maxHeight = 0;
+    let bumpiness = 0;
+    for (let x = 0; x < width; x++) {
+      for (let y = height - 1; y >= 0; y--) {
+        if (rows[y] & (1 << x)) {
+          heights[x] = y + 1;
+          break;
+        }
+      }
+      aggregateHeight += heights[x];
+      maxHeight = Math.max(maxHeight, heights[x]);
+      for (let y = 0; y < heights[x]; y++) {
+        if (!(rows[y] & (1 << x))) holes++;
+      }
+    }
+    for (let x = 0; x < width - 1; x++) {
+      bumpiness += Math.abs(heights[x] - heights[x + 1]);
+    }
+    return -12 * aggregateHeight - 260 * holes - 20 * bumpiness - 20 * maxHeight;
+  }
+
+  function clearFullRows(rows) {
+    let cleared = 0;
+    for (let y = 0; y < rows.length; y++) {
+      if (rows[y] === fullRow) {
+        rows.splice(y, 1);
+        rows.push(0);
+        cleared++;
+        y--;
+      }
+    }
+    return cleared;
+  }
+
+  function placeCells(rows, cells) {
+    const next = rows.slice();
+    for (const cell of cells) {
+      const x = cell % width;
+      const y = Math.floor(cell / width);
+      if (x < 0 || x >= width || y < 0 || y >= height) return null;
+      next[y] |= 1 << x;
+    }
+    return { rows: next, lines: clearFullRows(next) };
+  }
+
+  function fits(rows, cells, anchorX, anchorY) {
+    for (const [dx, dy] of cells) {
+      const x = anchorX + dx;
+      const y = anchorY + dy;
+      if (x < 0 || x >= width || y < 0 || y >= height || (rows[y] & (1 << x))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function landingPlacements(rows, typeId) {
+    const placements = [];
+    for (const cells of shapesFor(typeId)) {
+      const maxX = Math.max(...cells.map((cell) => cell[0]));
+      const maxY = Math.max(...cells.map((cell) => cell[1]));
+      for (let x = 0; x <= width - 1 - maxX; x++) {
+        let y = height - 1 - maxY;
+        if (!fits(rows, cells, x, y)) continue;
+        while (fits(rows, cells, x, y - 1)) y--;
+        const next = rows.slice();
+        for (const [dx, dy] of cells) next[y + dy] |= 1 << (x + dx);
+        placements.push({ rows: next, lines: clearFullRows(next) });
+      }
+    }
+    return placements;
+  }
+
+  function lineReward(lines, level) {
+    if (lines === 1) return lineWeights.singleLineClear * level;
+    if (lines === 2) return lineWeights.doubleLineClear * level;
+    if (lines === 3) return lineWeights.tripleLineClear * level;
+    if (lines >= 4) return lineWeights.tetrisLineClear * level;
+    return 0;
+  }
+
+  function searchFuture(rows, typeIds, level) {
+    let beam = [{ rows, score: 0, quality: boardQuality(rows) }];
+    for (let step = 0; step < Math.min(depth, typeIds.length); step++) {
+      const candidates = [];
+      const seenBoards = new Set();
+      for (const state of beam) {
+        for (const placement of landingPlacements(state.rows, typeIds[step])) {
+          const quality = boardQuality(placement.rows);
+          const score = state.score + Math.pow(discount, step) * (
+            lineReward(placement.lines, level) + quality - state.quality
+          );
+          const key = placement.rows.join(",");
+          if (!seenBoards.has(key)) {
+            seenBoards.add(key);
+            candidates.push({ rows: placement.rows, score, quality });
+          }
+        }
+      }
+      candidates.sort((a, b) => b.score - a.score);
+      beam = candidates.slice(0, beamWidth);
+      if (!beam.length) return -1000000000;
+    }
+    return beam.length ? beam[0].score : 0;
+  }
+
+  function evaluateTransform(finder, transformId, context) {
+    const typeId = finder.mLivePieceTypeId;
+    const piece = pieceData.getPiece(typeId, transformId);
+    if (!piece) return -1000000000;
+    const rows = rowsFrom(finder.mMatrixMinos);
+    const before = boardQuality(rows);
+    const current = placeCells(rows, piece.mMinosXY.slice(0, piece.mNumMinos));
+    if (!current) return -1000000000;
+
+    const queue = context.player.getPieceQueue();
+    const queueOffset = finder === context.ai.mTargetFinder2
+      && !context.player.mHoldPiece
+      ? 1
+      : 0;
+    const upcoming = [];
+    for (let i = queueOffset; i < queue.getNumPieces() && upcoming.length < depth; i++) {
+      const next = queue.getPieceAtIndex(i);
+      const nextId = next && next.mPieceDefinition && next.mPieceDefinition.mTypeId;
+      if (nextId) upcoming.push(nextId);
+    }
+
+    const levelComponent = context.player.mComponents.mObjects.find(
+      (component) => Number.isInteger(component.mLevelIndex)
+    );
+    const level = levelComponent ? levelComponent.mLevelIndex + 1 : 1;
+    const immediate = lineReward(current.lines, level) + boardQuality(current.rows) - before;
+    return immediate + discount * searchFuture(current.rows, upcoming, level);
+  }
+
+  for (const finder of finders) {
+    if (!finder.__lookaheadInstalled) {
+      const originalScore = finder.getTransformEvaluationScore;
+      const originalBest = finder.getBestTransform;
+      finder.__lookaheadCache = new Map();
+      finder.__lookaheadStateKey = null;
+      finder.getTransformEvaluationScore = function (transformId, refX, refY) {
+        if (!Number.isInteger(transformId) || transformId < 0) {
+          return originalScore.call(this, transformId, refX, refY);
+        }
+        if (this.__lookaheadCache.has(transformId)) {
+          return this.__lookaheadCache.get(transformId);
+        }
+        let value;
+        try {
+          value = evaluateTransform(this, transformId, this.__lookaheadContext);
+        } catch (error) {
+          value = originalScore.call(this, transformId, refX, refY);
+        }
+        if (!Number.isFinite(value)) {
+          value = originalScore.call(this, transformId, refX, refY);
+        }
+        this.__lookaheadCache.set(transformId, value);
+        return value;
+      };
+      finder.getBestTransform = function (...args) {
+        const context = this.__lookaheadContext;
+        const queue = context.player.getPieceQueue();
+        const queueKey = Array.from(
+          { length: queue.getNumPieces() },
+          (_, index) => {
+            const next = queue.getPieceAtIndex(index);
+            return next && next.mPieceDefinition && next.mPieceDefinition.mTypeId;
+          }
+        ).join(",");
+        const heldType = context.player.mHoldPiece
+          && context.player.mHoldPiece.mPieceDefinition
+          ? context.player.mHoldPiece.mPieceDefinition.mTypeId
+          : 0;
+        const levelComponent = context.player.mComponents.mObjects.find(
+          (component) => Number.isInteger(component.mLevelIndex)
+        );
+        const level = levelComponent ? levelComponent.mLevelIndex : 0;
+        const key = `${this.mLivePieceTypeId}:${this.mLivePieceStartingTransformId}:${heldType}:${queueKey}:${level}:${this.mMatrixMinos.join(",")}`;
+        if (key !== this.__lookaheadStateKey) {
+          this.__lookaheadCache.clear();
+          this.__lookaheadStateKey = key;
+          this.mDidSortReachableTransformsByEvaluationScore = false;
+        }
+        return originalBest.apply(this, args);
+      };
+      finder.__lookaheadInstalled = true;
+    }
+    finder.__lookaheadContext = { ai, player };
+  }
+  return finders.every((finder) => finder.__lookaheadInstalled);
+}"""
+AI_RUNTIME_OPTIONS_EXPRESSION = r"""(() => {
+  __AI_LOOKAHEAD_CODE__
+  const frame = document.getElementById("tetris-game-iframe");
+  const gameWindow = frame && frame.contentWindow;
+  const app = gameWindow && gameWindow.mBPSApp;
+  const sceneManager = app && app.getSceneMgr();
+  const gameScene = sceneManager && sceneManager.getManagedScene("game");
+  const gameManager = gameScene && typeof gameScene.getGameMgr === "function"
+    ? gameScene.getGameMgr()
+    : null;
+  const game = gameManager && typeof gameManager.getGame === "function"
+    ? gameManager.getGame()
+    : null;
+  const player = game && typeof game.getPlayerAtIndex === "function"
+    ? game.getPlayerAtIndex(0)
+    : null;
+  const scoreComponent = player && player.mComponents && player.mComponents.mObjects.find(
+    (component) => typeof component.mScore === "number" && component.mParams
+  );
+  const liveScoreParams = scoreComponent && scoreComponent.mParams;
+  const canConfigureLiveScore = liveScoreParams
+    && typeof liveScoreParams.setIntValueWithKeyString === "function"
+    && typeof liveScoreParams.getIntValueWithKeyStringPath === "function";
+  if (canConfigureLiveScore) {
+    liveScoreParams.setIntValueWithKeyString("scoreMultiplier", __GAME_SCORE_MULTIPLIER__);
+  }
+  const scoreMultiplierApplied = Boolean(
+    canConfigureLiveScore
+      && liveScoreParams.getIntValueWithKeyStringPath("scoreMultiplier") === __GAME_SCORE_MULTIPLIER__
+  );
+
+  const control = player && player.mControlComponent;
+  const inputController = control && control.x4394682035953266388x;
+  const controller = inputController && typeof inputController.getController === "function"
+    ? inputController.getController()
+    : null;
+  const ai = controller && typeof controller.getAIInputMgr === "function"
+    ? controller.getAIInputMgr()
+    : null;
+  if (!ai) return { ready: false, holdEnabled: false };
+
+  const components = player.mComponents && player.mComponents.mObjects;
+  const levelComponent = components
+    && components.find((component) => Number.isInteger(component.mLevelIndex));
+  const level = levelComponent ? levelComponent.mLevelIndex + 1 : 1;
+  const lateGame = level >= __LATE_GAME_START_LEVEL__;
+  const gameSpeed = lateGame
+    ? __LATE_GAME_SPEED__
+    : __GAME_SPEED__;
+  const actionTiming = lateGame
+    ? __LATE_GAME_ACTION_TIMING__
+    : __AI_ACTION_TIMING__;
+
+  ai.mParameter_enableHold = __AI_USE_HOLD__;
+  ai.mParameter_actionPreDelayMSEC_firstStepMin = actionTiming.firstActionMinDelayMSEC;
+  ai.mParameter_actionPreDelayMSEC_firstStepMax = actionTiming.firstActionMaxDelayMSEC;
+  ai.mParameter_actionPreDelayMSEC_moveLR = actionTiming.actionPreDelayMSEC;
+  ai.mParameter_actionPreDelayMSEC_rotate = actionTiming.actionPreDelayMSEC;
+  ai.mParameter_actionPreDelayMSEC_hardDrop = actionTiming.actionPreDelayMSEC;
+  app.mTimeScale = gameSpeed;
+  const searchEnabled = installLookahead(
+    ai,
+    player,
+    __AI_STRATEGY__,
+    __AI_LOOKAHEAD_DEPTH__,
+    __AI_LOOKAHEAD_BEAM_WIDTH__,
+    __AI_LOOKAHEAD_DISCOUNT__
+  );
+  return {
+    ready: true,
+    holdEnabled: ai.mParameter_enableHold,
+    scoreMultiplierApplied,
+    searchEnabled,
+    level,
+    lateGame,
+    gameSpeed: app.mTimeScale,
+  };
+})()"""
 AI_MONITOR_EXPRESSION = r"""(() => {
   const frame = document.getElementById("tetris-game-iframe");
   const gameWindow = frame && frame.contentWindow;
@@ -84,14 +515,123 @@ AI_MONITOR_EXPRESSION = r"""(() => {
     return { ready: false, enabled: false };
   }
 
+  const appConfig = typeof app.x1204575278780102846x === "function"
+    ? app.x1204575278780102846x()
+    : null;
+  const evaluation = appConfig
+    && typeof appConfig.getDictionaryWithKeyStringPath === "function"
+    && appConfig.getDictionaryWithKeyStringPath(
+    "gameMgr.game.players.player-base.playerComponents.control.params.AIInput.evaluation"
+  );
+  const canConfigureStrategy = evaluation
+    && typeof evaluation.setIntValueWithKeyString === "function"
+    && typeof evaluation.toJSONString === "function";
+  if (canConfigureStrategy) {
+    for (const [name, value] of Object.entries(__AI_STRATEGY__)) {
+      evaluation.setIntValueWithKeyString(name, value);
+    }
+  }
+  const evaluationValues = canConfigureStrategy
+    ? JSON.parse(evaluation.toJSONString())
+    : {};
+  const strategyApplied = Boolean(
+    canConfigureStrategy && Object.entries(__AI_STRATEGY__).every(
+      ([name, value]) => evaluationValues[name] === value
+    )
+  );
+  const scoreParams = appConfig
+    && typeof appConfig.getDictionaryWithKeyStringPath === "function"
+    && appConfig.getDictionaryWithKeyStringPath(
+    "gameMgr.game.players.player-base.playerComponents.score.params"
+  );
+  const canConfigureScore = scoreParams
+    && typeof scoreParams.setIntValueWithKeyString === "function"
+    && typeof scoreParams.getIntValueWithKeyStringPath === "function";
+  if (canConfigureScore) {
+    scoreParams.setIntValueWithKeyString("scoreMultiplier", __GAME_SCORE_MULTIPLIER__);
+  }
+  const scoreMultiplierApplied = Boolean(
+    canConfigureScore
+      && scoreParams.getIntValueWithKeyStringPath("scoreMultiplier") === __GAME_SCORE_MULTIPLIER__
+  );
+  const aiInput = appConfig
+    && typeof appConfig.getDictionaryWithKeyStringPath === "function"
+    && appConfig.getDictionaryWithKeyStringPath(
+    "gameMgr.game.players.player-base.playerComponents.control.params.AIInput"
+  );
+  const canConfigureTiming = aiInput
+    && typeof aiInput.setIntValueWithKeyString === "function"
+    && typeof aiInput.toJSONString === "function";
+  if (canConfigureTiming) {
+    for (const [name, value] of Object.entries(__AI_ACTION_TIMING__)) {
+      aiInput.setIntValueWithKeyString(name, value);
+    }
+  }
+  const aiInputValues = canConfigureTiming ? JSON.parse(aiInput.toJSONString()) : {};
+  const aiControlsApplied = Boolean(
+    canConfigureTiming
+      && Object.entries(__AI_ACTION_TIMING__).every(
+      ([name, value]) => aiInputValues[name] === value
+    )
+  );
+
   const wasEnabled = app.getIsAIAutoModeOn();
+  const previousGameSpeed = app.mTimeScale;
   if (!wasEnabled) app.setIsAIAutoModeOn(true);
   return {
     ready: true,
     enabled: app.getIsAIAutoModeOn(),
     restored: !wasEnabled,
+    strategyApplied,
+    scoreMultiplierApplied,
+    aiControlsApplied,
+    gameSpeed: app.mTimeScale,
+    speedChanged: previousGameSpeed !== app.mTimeScale,
   };
 })()"""
+
+
+def game_expression(template: str) -> str:
+    """將遊戲速度與 AI 評分參數填入網頁檢查程式。"""
+    if not 0.5 <= GAME_SPEED_MULTIPLIER <= 3.0:
+        raise ValueError("GAME_SPEED_MULTIPLIER 必須介於 0.5 到 3.0。")
+    if not 0.5 <= LATE_GAME_SPEED_MULTIPLIER <= 3.0:
+        raise ValueError("LATE_GAME_SPEED_MULTIPLIER 必須介於 0.5 到 3.0。")
+    if not 1 <= GAME_SCORE_MULTIPLIER <= 1_000_000_000_000:
+        raise ValueError("GAME_SCORE_MULTIPLIER 必須介於 1 到 1,000,000,000,000。")
+    expression = template.replace("__GAME_SPEED__", repr(GAME_SPEED_MULTIPLIER))
+    expression = expression.replace("__GAME_SCORE_MULTIPLIER__", str(GAME_SCORE_MULTIPLIER))
+    return expression.replace(
+        "__AI_STRATEGY__",
+        json.dumps(AI_STRATEGY, separators=(",", ":")),
+    ).replace(
+        "__AI_ACTION_TIMING__",
+        json.dumps(AI_ACTION_TIMING, separators=(",", ":")),
+    ).replace(
+        "__AI_USE_HOLD__",
+        json.dumps(AI_USE_HOLD),
+    ).replace(
+        "__LATE_GAME_START_LEVEL__",
+        str(LATE_GAME_START_LEVEL),
+    ).replace(
+        "__LATE_GAME_SPEED__",
+        repr(LATE_GAME_SPEED_MULTIPLIER),
+    ).replace(
+        "__LATE_GAME_ACTION_TIMING__",
+        json.dumps(LATE_GAME_ACTION_TIMING, separators=(",", ":")),
+    ).replace(
+        "__AI_LOOKAHEAD_CODE__",
+        AI_LOOKAHEAD_CODE,
+    ).replace(
+        "__AI_LOOKAHEAD_DEPTH__",
+        str(AI_LOOKAHEAD_DEPTH),
+    ).replace(
+        "__AI_LOOKAHEAD_BEAM_WIDTH__",
+        str(AI_LOOKAHEAD_BEAM_WIDTH),
+    ).replace(
+        "__AI_LOOKAHEAD_DISCOUNT__",
+        repr(AI_LOOKAHEAD_DISCOUNT),
+    )
 
 
 def find_browser() -> str:
@@ -364,17 +904,23 @@ def main():
         deadline = time.monotonic() + GAME_INIT_TIMEOUT
         status = None
         while time.monotonic() < deadline:
-            status = devtools.evaluate(AI_READY_EXPRESSION)
+            status = devtools.evaluate(game_expression(AI_READY_EXPRESSION))
             if (
                 status
                 and status.get("enabled")
                 and status.get("canvasFound")
                 and status.get("menuReady")
+                and status.get("strategyApplied")
+                and status.get("scoreMultiplierApplied")
+                and status.get("aiControlsApplied")
+                and status.get("gameSpeed") == GAME_SPEED_MULTIPLIER
             ):
                 break
             time.sleep(POLL_INTERVAL)
         else:
-            raise RuntimeError("遊戲主選單未完成載入，請確認 play.tetris.com 已正常顯示。")
+            raise RuntimeError(
+                "遊戲主選單、AI 策略或三倍計分設定未完成載入，請確認 play.tetris.com 正常顯示。"
+            )
 
         devtools.call("Page.bringToFront")
         print("已確認遊戲主選單與 AI 開關，正在開始遊戲……", flush=True)
@@ -387,20 +933,85 @@ def main():
         else:
             raise RuntimeError("AI 已啟用，但遊戲沒有進入盤面；請確認遊戲主選單是否已顯示。")
 
-        print("AI 已啟用並送出開始鍵；遊戲正在瀏覽器中執行。", flush=True)
+        hold_deadline = time.monotonic() + 5
+        while time.monotonic() < hold_deadline:
+            hold_status = devtools.evaluate(game_expression(AI_RUNTIME_OPTIONS_EXPRESSION))
+            if (
+                hold_status
+                and hold_status.get("ready")
+                and hold_status.get("holdEnabled")
+                and hold_status.get("scoreMultiplierApplied")
+                and hold_status.get("searchEnabled")
+            ):
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("遊戲已開始，但無法啟用 AI 的 Hold 或多方塊搜尋。")
+
+        print(
+            f"AI 多方塊搜尋與 Hold 已啟用；實際得分 x{GAME_SCORE_MULTIPLIER}，"
+            f"前期速度 {GAME_SPEED_MULTIPLIER:g} 倍，"
+            f"第 {LATE_GAME_START_LEVEL} 級起自動調為 {LATE_GAME_SPEED_MULTIPLIER:g} 倍。",
+            flush=True,
+        )
+        print("遊戲正在瀏覽器中執行。", flush=True)
         print("停止時在這個終端機按 Ctrl+C，程式會關閉它啟動的瀏覽器。", flush=True)
 
         monitor_state = "ready"
+        last_late_game = hold_status.get("lateGame")
         while True:
             time.sleep(MONITOR_INTERVAL)
             if browser_process.poll() is not None:
                 raise RuntimeError("瀏覽器已關閉，停止監控。")
 
-            status = devtools.evaluate(AI_MONITOR_EXPRESSION)
+            status = devtools.evaluate(game_expression(AI_MONITOR_EXPRESSION))
+            runtime_status = devtools.evaluate(game_expression(AI_RUNTIME_OPTIONS_EXPRESSION))
+            if runtime_status and runtime_status.get("ready"):
+                if last_late_game is not None and runtime_status.get("lateGame") != last_late_game:
+                    print(
+                        f"進入第 {runtime_status.get('level')} 級，"
+                        f"遊戲速度已調為 {runtime_status.get('gameSpeed'):g} 倍，"
+                        "AI 動作節奏已自動調整。",
+                        flush=True,
+                    )
+                last_late_game = runtime_status.get("lateGame")
             if not status or not status.get("ready"):
                 if monitor_state != "loading":
                     print("偵測到遊戲正在載入或重新整理，等待 AI 恢復……", flush=True)
                 monitor_state = "loading"
+                continue
+
+            if not runtime_status or not runtime_status.get("ready"):
+                if monitor_state != "search":
+                    print("AI 搜尋器正在重新初始化……", flush=True)
+                monitor_state = "search"
+                continue
+
+            if not runtime_status.get("searchEnabled"):
+                if monitor_state != "search":
+                    print("多方塊搜尋尚未啟用，正在重試……", flush=True)
+                monitor_state = "search"
+                continue
+
+            if not status.get("strategyApplied"):
+                if monitor_state != "strategy":
+                    print("AI 策略設定尚未載入，正在重試……", flush=True)
+                monitor_state = "strategy"
+                continue
+
+            if (
+                not status.get("scoreMultiplierApplied")
+                or not runtime_status.get("scoreMultiplierApplied")
+            ):
+                if monitor_state != "score-multiplier":
+                    print("實際計分倍率尚未套用，正在重試……", flush=True)
+                monitor_state = "score-multiplier"
+                continue
+
+            if not status.get("aiControlsApplied"):
+                if monitor_state != "timing":
+                    print("AI 動作節奏尚未載入，正在重試……", flush=True)
+                monitor_state = "timing"
                 continue
 
             if not status.get("enabled"):
@@ -410,9 +1021,17 @@ def main():
                 continue
 
             if monitor_state != "ready":
-                print("遊戲已恢復，AI 正常運行。", flush=True)
+                print(
+                    f"遊戲已恢復，AI 正常運行（速度 {runtime_status.get('gameSpeed', GAME_SPEED_MULTIPLIER):g} 倍）。",
+                    flush=True,
+                )
             elif status.get("restored"):
                 print("偵測到 AI 開關被關閉，已自動重新啟用。", flush=True)
+            elif status.get("speedChanged"):
+                print(
+                    f"已重新套用遊戲速度：{runtime_status.get('gameSpeed', GAME_SPEED_MULTIPLIER):g} 倍。",
+                    flush=True,
+                )
             monitor_state = "ready"
     finally:
         try:
@@ -436,4 +1055,3 @@ if __name__ == "__main__":
         print("\n已停止。")
     except Exception as error:
         print(f"啟動失敗：{error}")
-        ˙ˊˊ˙˙嗎
