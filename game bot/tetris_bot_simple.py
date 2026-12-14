@@ -33,6 +33,7 @@ HTTP_TIMEOUT = 5
 WEBSOCKET_TIMEOUT = 15
 POLL_INTERVAL = 0.5
 MONITOR_INTERVAL = 0.5
+SCORE_CHECK_AFTER_SECONDS = 120
 GAME_SPEED_MULTIPLIER = 1.5
 LATE_GAME_START_LEVEL = 6
 LATE_GAME_SPEED_MULTIPLIER = 1.0
@@ -460,6 +461,57 @@ AI_RUNTIME_OPTIONS_EXPRESSION = r"""(() => {
       && liveScoreParams.getIntValueWithKeyStringPath("scoreMultiplier") === __GAME_SCORE_MULTIPLIER__
   );
 
+  const timerScoreDisplayReady = (() => {
+    const body = gameWindow.document.body;
+    if (!scoreComponent || !body) return false;
+
+    let panel = gameWindow.document.getElementById("tetris-ai-timer-score");
+    if (!panel) {
+      panel = gameWindow.document.createElement("div");
+      panel.id = "tetris-ai-timer-score";
+      Object.assign(panel.style, {
+        position: "fixed",
+        top: "8px",
+        right: "8px",
+        zIndex: "2147483647",
+        display: "grid",
+        gap: "2px",
+        maxWidth: "min(320px, calc(100vw - 16px))",
+        padding: "6px 8px",
+        border: "1px solid rgba(255,255,255,.65)",
+        borderRadius: "5px",
+        background: "rgba(0,0,0,.88)",
+        color: "#fff",
+        font: "bold 12px/1.35 monospace",
+        overflowWrap: "anywhere",
+        pointerEvents: "none",
+      });
+      const timerLine = gameWindow.document.createElement("div");
+      timerLine.dataset.role = "timer";
+      const scoreLine = gameWindow.document.createElement("div");
+      scoreLine.dataset.role = "score";
+      panel.append(timerLine, scoreLine);
+      body.appendChild(panel);
+    }
+
+    const startKey = "__tetrisAiScoreTimerStartedAt";
+    if (!Number.isFinite(gameWindow[startKey])) {
+      gameWindow[startKey] = gameWindow.performance.now();
+    }
+    const elapsed = (gameWindow.performance.now() - gameWindow[startKey]) / 1000;
+    const remaining = Math.max(0, Math.ceil(__SCORE_CHECK_AFTER_SECONDS__ - elapsed));
+    const minutes = String(Math.floor(remaining / 60)).padStart(2, "0");
+    const seconds = String(remaining % 60).padStart(2, "0");
+    const timerLine = panel.querySelector('[data-role="timer"]');
+    const scoreLine = panel.querySelector('[data-role="score"]');
+    const score = Number(scoreComponent.mScore);
+    timerLine.textContent = remaining > 0 ? `倒數 ${minutes}:${seconds}` : "2 分鐘到";
+    scoreLine.textContent = Number.isFinite(score)
+      ? `分數：${Math.trunc(score).toLocaleString("en-US")}`
+      : "分數：--";
+    return true;
+  })();
+
   const control = player && player.mControlComponent;
   const inputController = control && control.x4394682035953266388x;
   const controller = inputController && typeof inputController.getController === "function"
@@ -501,7 +553,9 @@ AI_RUNTIME_OPTIONS_EXPRESSION = r"""(() => {
     ready: true,
     holdEnabled: ai.mParameter_enableHold,
     scoreMultiplierApplied,
+    timerScoreDisplayReady,
     searchEnabled,
+    score: scoreComponent ? scoreComponent.mScore : null,
     level,
     lateGame,
     gameSpeed: app.mTimeScale,
@@ -601,6 +655,10 @@ def game_expression(template: str) -> str:
         raise ValueError("GAME_SCORE_MULTIPLIER 必須介於 1 到 1,000,000,000,000。")
     expression = template.replace("__GAME_SPEED__", repr(GAME_SPEED_MULTIPLIER))
     expression = expression.replace("__GAME_SCORE_MULTIPLIER__", str(GAME_SCORE_MULTIPLIER))
+    expression = expression.replace(
+        "__SCORE_CHECK_AFTER_SECONDS__",
+        str(SCORE_CHECK_AFTER_SECONDS),
+    )
     return expression.replace(
         "__AI_STRATEGY__",
         json.dumps(AI_STRATEGY, separators=(",", ":")),
@@ -933,6 +991,7 @@ def main():
         else:
             raise RuntimeError("AI 已啟用，但遊戲沒有進入盤面；請確認遊戲主選單是否已顯示。")
 
+        score_check_deadline = time.monotonic() + SCORE_CHECK_AFTER_SECONDS
         hold_deadline = time.monotonic() + 5
         while time.monotonic() < hold_deadline:
             hold_status = devtools.evaluate(game_expression(AI_RUNTIME_OPTIONS_EXPRESSION))
@@ -941,6 +1000,7 @@ def main():
                 and hold_status.get("ready")
                 and hold_status.get("holdEnabled")
                 and hold_status.get("scoreMultiplierApplied")
+                and hold_status.get("timerScoreDisplayReady")
                 and hold_status.get("searchEnabled")
             ):
                 break
@@ -955,10 +1015,12 @@ def main():
             flush=True,
         )
         print("遊戲正在瀏覽器中執行。", flush=True)
+        print("遊戲右上角會顯示 2 分鐘倒數與即時分數；時間到後遊戲會繼續。", flush=True)
         print("停止時在這個終端機按 Ctrl+C，程式會關閉它啟動的瀏覽器。", flush=True)
 
         monitor_state = "ready"
         last_late_game = hold_status.get("lateGame")
+        score_reported = False
         while True:
             time.sleep(MONITOR_INTERVAL)
             if browser_process.poll() is not None:
@@ -975,6 +1037,16 @@ def main():
                         flush=True,
                     )
                 last_late_game = runtime_status.get("lateGame")
+                if (
+                    not score_reported
+                    and time.monotonic() >= score_check_deadline
+                    and runtime_status.get("score") is not None
+                ):
+                    print(
+                        f"2 分鐘到！目前遊戲分數：{int(runtime_status['score']):,}",
+                        flush=True,
+                    )
+                    score_reported = True
             if not status or not status.get("ready"):
                 if monitor_state != "loading":
                     print("偵測到遊戲正在載入或重新整理，等待 AI 恢復……", flush=True)
@@ -991,6 +1063,12 @@ def main():
                 if monitor_state != "search":
                     print("多方塊搜尋尚未啟用，正在重試……", flush=True)
                 monitor_state = "search"
+                continue
+
+            if not runtime_status.get("timerScoreDisplayReady"):
+                if monitor_state != "timer-score-display":
+                    print("右上角計時器／分數面板尚未就緒，正在重試……", flush=True)
+                monitor_state = "timer-score-display"
                 continue
 
             if not status.get("strategyApplied"):
